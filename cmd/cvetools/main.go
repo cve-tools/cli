@@ -1,0 +1,608 @@
+package main
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/wippy-projects/cvetools-cli/internal/api"
+	"github.com/wippy-projects/cvetools-cli/internal/config"
+	"github.com/wippy-projects/cvetools-cli/internal/output"
+)
+
+var (
+	flagAPIKey string
+	flagAPIURL string
+	flagJSON   bool
+)
+
+func main() {
+	root := &cobra.Command{
+		Use:   "cvetools",
+		Short: "CVE Tools CLI — vulnerability intelligence from your terminal",
+	}
+
+	root.PersistentFlags().StringVar(&flagAPIKey, "api-key", "", "API key (overrides config and env)")
+	root.PersistentFlags().StringVar(&flagAPIURL, "api-url", "", "API base URL (overrides config and env)")
+	root.PersistentFlags().BoolVar(&flagJSON, "json", false, "output as JSON")
+
+	// --- auth ---
+	authCmd := &cobra.Command{Use: "auth", Short: "Manage authentication"}
+
+	authCmd.AddCommand(
+		&cobra.Command{
+			Use:   "login",
+			Short: "Save your API key",
+			RunE:  authLogin,
+		},
+		&cobra.Command{
+			Use:   "logout",
+			Short: "Remove saved API key",
+			RunE:  authLogout,
+		},
+		&cobra.Command{
+			Use:   "whoami",
+			Short: "Show current authenticated user",
+			RunE:  authWhoAmI,
+		},
+	)
+
+	// --- cve ---
+	cveCmd := &cobra.Command{Use: "cve", Short: "Browse and search CVEs"}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List recent CVEs",
+		RunE:  cveList,
+	}
+	listCmd.Flags().Int("limit", 20, "results per page (max 100)")
+	listCmd.Flags().Int("page", 1, "page number")
+	listCmd.Flags().String("priority", "", "filter by priority (critical, high, medium, low)")
+	listCmd.Flags().String("year", "", "filter by year (e.g. 2024)")
+	listCmd.Flags().Bool("kev", false, "only CISA KEV entries")
+	listCmd.Flags().Bool("has-exploit", false, "only CVEs with known exploits")
+	listCmd.Flags().String("sort", "date", "sort by: date, cvss, epss")
+
+	showCmd := &cobra.Command{
+		Use:   "show <CVE-ID>",
+		Short: "Show detailed CVE information",
+		Args:  cobra.ExactArgs(1),
+		RunE:  cveShow,
+	}
+
+	searchCmd := &cobra.Command{
+		Use:   "search <query>",
+		Short: "Full-text search for CVEs",
+		Args:  cobra.MinimumNArgs(1),
+		RunE:  cveSearch,
+	}
+	searchCmd.Flags().Int("limit", 20, "results per page (max 100)")
+	searchCmd.Flags().Int("page", 1, "page number")
+	searchCmd.Flags().String("priority", "", "filter by priority")
+	searchCmd.Flags().String("year", "", "filter by year")
+	searchCmd.Flags().Bool("kev", false, "only CISA KEV entries")
+	searchCmd.Flags().Bool("has-exploit", false, "only with known exploits")
+	searchCmd.Flags().String("vendor", "", "filter by vendor")
+	searchCmd.Flags().Float64("cvss-min", 0, "minimum CVSS score")
+	searchCmd.Flags().Float64("cvss-max", 0, "maximum CVSS score")
+
+	cveCmd.AddCommand(listCmd, showCmd, searchCmd)
+
+	// --- stats ---
+	statsCmd := &cobra.Command{
+		Use:   "stats",
+		Short: "Show CVE database statistics",
+		RunE:  statsOverview,
+	}
+
+	root.AddCommand(authCmd, cveCmd, statsCmd)
+
+	if err := root.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+// ---------- helpers ----------
+
+func newClient() *api.Client {
+	cfg := config.Load()
+	apiKey := cfg.APIKey
+	baseURL := cfg.BaseURL
+
+	if flagAPIKey != "" {
+		apiKey = flagAPIKey
+	}
+	if flagAPIURL != "" {
+		baseURL = flagAPIURL
+	}
+
+	return api.NewClient(baseURL, apiKey)
+}
+
+func requireAuth() *api.Client {
+	c := newClient()
+	if c.APIKey == "" {
+		output.Errorf("Not authenticated. Run: cvetools auth login")
+		os.Exit(1)
+	}
+	return c
+}
+
+func formatDate(s string) string {
+	if s == "" {
+		return "—"
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		// Try without timezone
+		t, err = time.Parse("2006-01-02T15:04:05", s)
+		if err != nil {
+			return s
+		}
+	}
+	return t.Format("Jan 02 2006")
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max-3] + "..."
+}
+
+// ---------- auth commands ----------
+
+func authLogin(_ *cobra.Command, _ []string) error {
+	fmt.Print("Enter your API key: ")
+	var key string
+	if _, err := fmt.Scanln(&key); err != nil {
+		return fmt.Errorf("read input: %w", err)
+	}
+
+	key = strings.TrimSpace(key)
+	if key == "" {
+		output.Errorf("API key cannot be empty")
+		return nil
+	}
+
+	cfg := config.Load()
+	cfg.APIKey = key
+	if flagAPIURL != "" {
+		cfg.BaseURL = flagAPIURL
+	}
+
+	// Validate the key
+	c := api.NewClient(cfg.BaseURL, key)
+	profile, err := c.WhoAmI()
+	if err != nil {
+		output.Errorf("Authentication failed: %v", err)
+		return nil
+	}
+
+	if err := cfg.Save(); err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+
+	output.Infof("Authenticated as %s (%s)", profile.User.FullName, profile.User.Email)
+	output.Infof("Config saved to %s", config.Path())
+	return nil
+}
+
+func authLogout(_ *cobra.Command, _ []string) error {
+	if err := config.Clear(); err != nil {
+		if os.IsNotExist(err) {
+			output.Infof("Already logged out.")
+			return nil
+		}
+		return fmt.Errorf("remove config: %w", err)
+	}
+	output.Infof("Logged out. Config removed.")
+	return nil
+}
+
+func authWhoAmI(_ *cobra.Command, _ []string) error {
+	c := requireAuth()
+	profile, err := c.WhoAmI()
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+
+	if flagJSON {
+		return output.PrintJSON(profile)
+	}
+
+	fmt.Println(output.Bold("Authenticated User"))
+	fmt.Println()
+	output.PrintKeyValue("Name", profile.User.FullName)
+	output.PrintKeyValue("Email", profile.User.Email)
+	output.PrintKeyValue("User ID", profile.User.UserID)
+	output.PrintKeyValue("Status", profile.User.Status)
+	output.PrintKeyValue("Admin", fmt.Sprintf("%v", profile.Security.IsAdmin))
+	if len(profile.Security.Groups) > 0 {
+		output.PrintKeyValue("Groups", strings.Join(profile.Security.Groups, ", "))
+	}
+	return nil
+}
+
+// ---------- cve commands ----------
+
+func cveList(cmd *cobra.Command, _ []string) error {
+	c := requireAuth()
+
+	params := url.Values{}
+
+	if v, _ := cmd.Flags().GetInt("limit"); v > 0 {
+		params.Set("limit", fmt.Sprintf("%d", v))
+	}
+	if v, _ := cmd.Flags().GetInt("page"); v > 1 {
+		params.Set("page", fmt.Sprintf("%d", v))
+	}
+	if v, _ := cmd.Flags().GetString("priority"); v != "" {
+		params.Set("priority", v)
+	}
+	if v, _ := cmd.Flags().GetString("year"); v != "" {
+		params.Set("year", v)
+	}
+	if v, _ := cmd.Flags().GetBool("kev"); v {
+		params.Set("in_kev", "1")
+	}
+	if v, _ := cmd.Flags().GetBool("has-exploit"); v {
+		params.Set("has_exploit", "1")
+	}
+
+	sortBy, _ := cmd.Flags().GetString("sort")
+	switch sortBy {
+	case "cvss":
+		params.Set("sort_by", "cvss_score")
+	case "epss":
+		params.Set("sort_by", "epss_score")
+	default:
+		params.Set("sort_by", "date_published")
+	}
+	params.Set("sort_dir", "desc")
+
+	result, err := c.ListCVEs(params)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+
+	if flagJSON {
+		return output.PrintJSON(result)
+	}
+
+	printCVEList(result)
+	return nil
+}
+
+func cveShow(_ *cobra.Command, args []string) error {
+	c := requireAuth()
+
+	cveID := strings.ToUpper(args[0])
+	detail, err := c.GetCVE(cveID)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+
+	if flagJSON {
+		return output.PrintJSON(detail)
+	}
+
+	printCVEDetail(detail)
+	return nil
+}
+
+func cveSearch(cmd *cobra.Command, args []string) error {
+	c := requireAuth()
+
+	params := url.Values{}
+	params.Set("q", strings.Join(args, " "))
+
+	if v, _ := cmd.Flags().GetInt("limit"); v > 0 {
+		params.Set("limit", fmt.Sprintf("%d", v))
+	}
+	if v, _ := cmd.Flags().GetInt("page"); v > 1 {
+		params.Set("page", fmt.Sprintf("%d", v))
+	}
+	if v, _ := cmd.Flags().GetString("priority"); v != "" {
+		params.Set("priority", v)
+	}
+	if v, _ := cmd.Flags().GetString("year"); v != "" {
+		params.Set("year", v)
+	}
+	if v, _ := cmd.Flags().GetBool("kev"); v {
+		params.Set("in_kev", "1")
+	}
+	if v, _ := cmd.Flags().GetBool("has-exploit"); v {
+		params.Set("has_exploit", "1")
+	}
+	if v, _ := cmd.Flags().GetString("vendor"); v != "" {
+		params.Set("vendor", v)
+	}
+	if v, _ := cmd.Flags().GetFloat64("cvss-min"); v > 0 {
+		params.Set("cvss_min", fmt.Sprintf("%.1f", v))
+	}
+	if v, _ := cmd.Flags().GetFloat64("cvss-max"); v > 0 {
+		params.Set("cvss_max", fmt.Sprintf("%.1f", v))
+	}
+
+	result, err := c.SearchCVEs(params)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+
+	if flagJSON {
+		return output.PrintJSON(result)
+	}
+
+	printCVEList(result)
+	return nil
+}
+
+// ---------- stats command ----------
+
+func statsOverview(_ *cobra.Command, _ []string) error {
+	c := requireAuth()
+
+	stats, err := c.StatsOverview()
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+
+	if flagJSON {
+		return output.PrintJSON(stats)
+	}
+
+	fmt.Println(output.Bold("CVE Database Overview"))
+	fmt.Println()
+	output.PrintKeyValue("Total CVEs", fmt.Sprintf("%d", stats.Total))
+	output.PrintKeyValue("In CISA KEV", fmt.Sprintf("%d", stats.InKEV))
+	output.PrintKeyValue("High EPSS", fmt.Sprintf("%d", stats.HighEPSS))
+	output.PrintKeyValue("With Exploits", fmt.Sprintf("%d", stats.WithExploits))
+
+	if len(stats.ByPriority) > 0 {
+		output.PrintSection("By Priority")
+		for _, p := range []string{"critical", "high", "medium", "low"} {
+			if count, ok := stats.ByPriority[p]; ok {
+				fmt.Printf("  %s  %d\n", output.ColorPriority(fmt.Sprintf("%-10s", p)), count)
+			}
+		}
+	}
+
+	if len(stats.ByExploitSource) > 0 {
+		output.PrintSection("Exploit Sources")
+		for source, count := range stats.ByExploitSource {
+			fmt.Printf("  %-16s  %d\n", source, count)
+		}
+	}
+
+	if len(stats.ByProductType) > 0 {
+		output.PrintSection("By Product Type")
+		for ptype, count := range stats.ByProductType {
+			fmt.Printf("  %-16s  %d\n", ptype, count)
+		}
+	}
+
+	fmt.Println()
+	return nil
+}
+
+// ---------- print helpers ----------
+
+func printCVEList(result *api.CVEListResponse) {
+	headers := []string{"ID", "CVSS", "PRIORITY", "EPSS", "KEV", "PUBLISHED", "TITLE"}
+	rows := make([][]string, 0, len(result.Items))
+
+	for _, item := range result.Items {
+		kev := ""
+		if item.InKEV {
+			kev = "✓"
+		}
+
+		cvss := "—"
+		if item.CVSSScore > 0 {
+			cvss = fmt.Sprintf("%.1f", item.CVSSScore)
+		}
+
+		epss := "—"
+		if item.EPSSScore > 0 {
+			epss = fmt.Sprintf("%.2f", item.EPSSScore)
+		}
+
+		rows = append(rows, []string{
+			item.ID,
+			cvss,
+			output.ColorPriority(item.Priority),
+			epss,
+			kev,
+			formatDate(item.DatePublished),
+			truncate(item.Title, 50),
+		})
+	}
+
+	output.PrintTable(headers, rows)
+
+	fmt.Printf("\nPage %d/%d (total: %d)\n", result.Page, result.TotalPages, result.Total)
+}
+
+func printCVEDetail(d *api.CVEDetail) {
+	// Header
+	title := d.Title
+	if title == "" && len(d.Descriptions) > 0 {
+		title = truncate(d.Descriptions[0].Value, 80)
+	}
+	fmt.Printf("%s — %s\n", output.Bold(d.ID), title)
+	fmt.Println(strings.Repeat("═", 60))
+	fmt.Println()
+
+	// Core fields
+	output.PrintKeyValue("Priority", output.ColorPriority(d.Priority))
+
+	if d.CVSSScore > 0 {
+		cvssStr := fmt.Sprintf("%.1f (%s)", d.CVSSScore, output.ColorSeverity(d.CVSSSeverity))
+		if d.CVSSVector != "" {
+			cvssStr += " — " + d.CVSSVector
+		}
+		output.PrintKeyValue("CVSS", cvssStr)
+	}
+
+	if d.EPSSScore > 0 {
+		output.PrintKeyValue("EPSS", fmt.Sprintf("%.4f (%dth percentile)", d.EPSSScore, int(d.EPSSPercentile)))
+	}
+
+	if d.InKEV {
+		kevStr := "Yes"
+		if d.KEVDateAdded != "" {
+			kevStr += " (added " + formatDate(d.KEVDateAdded) + ")"
+		}
+		if d.KEVRansomwareUse {
+			kevStr += " — ransomware: Known"
+		}
+		output.PrintKeyValue("KEV", kevStr)
+	}
+
+	output.PrintKeyValue("Published", formatDate(d.DatePublished))
+	output.PrintKeyValue("Updated", formatDate(d.DateUpdated))
+
+	if len(d.Sources) > 0 {
+		names := make([]string, len(d.Sources))
+		for i, s := range d.Sources {
+			names[i] = s.Source
+		}
+		output.PrintKeyValue("Sources", strings.Join(names, ", "))
+	}
+
+	// Description
+	for _, desc := range d.Descriptions {
+		if desc.Lang == "en" || len(d.Descriptions) == 1 {
+			output.PrintSection("Description")
+			// Word-wrap at ~78 chars with indent
+			words := strings.Fields(desc.Value)
+			line := "  "
+			for _, w := range words {
+				if len(line)+len(w)+1 > 80 {
+					fmt.Println(line)
+					line = "  "
+				}
+				if line == "  " {
+					line += w
+				} else {
+					line += " " + w
+				}
+			}
+			if line != "  " {
+				fmt.Println(line)
+			}
+			break
+		}
+	}
+
+	// AI Summary
+	if d.AISummary != "" {
+		output.PrintSection("AI Summary")
+		fmt.Printf("  %s\n", d.AISummary)
+	}
+
+	// Affected products
+	if len(d.Affected) > 0 {
+		output.PrintSection("Affected Products")
+		for _, a := range d.Affected {
+			versions := make([]string, 0, len(a.AffectedVersions))
+			for _, v := range a.AffectedVersions {
+				versions = append(versions, v.Version)
+			}
+			vStr := ""
+			if len(versions) > 0 {
+				vStr = " (" + strings.Join(versions, ", ") + ")"
+			}
+			output.PrintBullet(fmt.Sprintf("%s / %s%s", a.Vendor, a.Product, vStr))
+		}
+	}
+
+	// Weaknesses
+	if len(d.Weaknesses) > 0 {
+		output.PrintSection("Weaknesses")
+		for _, w := range d.Weaknesses {
+			output.PrintBullet(fmt.Sprintf("%s — %s", output.Cyan(w.CWEID), w.WeaknessName))
+		}
+	}
+
+	// Attack techniques
+	if len(d.AttackTechniques) > 0 {
+		output.PrintSection("ATT&CK Techniques")
+		for _, t := range d.AttackTechniques {
+			output.PrintBullet(fmt.Sprintf("%s %s [%s]", t.TechniqueID, t.TechniqueName, t.TacticName))
+		}
+	}
+
+	// References (top 10)
+	if len(d.References) > 0 {
+		output.PrintSection("References")
+		limit := len(d.References)
+		if limit > 10 {
+			limit = 10
+		}
+		for _, r := range d.References[:limit] {
+			tags := ""
+			if len(r.Tags) > 0 {
+				tags = " [" + strings.Join(r.Tags, ", ") + "]"
+			}
+			output.PrintBullet(r.URL + tags)
+		}
+		if len(d.References) > 10 {
+			fmt.Printf("  ... and %d more\n", len(d.References)-10)
+		}
+	}
+
+	// Exploits
+	if len(d.ExploitLinks) > 0 {
+		output.PrintSection(fmt.Sprintf("Exploits (%d)", len(d.ExploitLinks)))
+		for _, e := range d.ExploitLinks {
+			desc := e.Description
+			if desc == "" {
+				desc = e.URL
+			}
+			source := e.Source
+			if e.GitHubRepo != "" {
+				source = fmt.Sprintf("github: %s", e.GitHubRepo)
+				if e.GitHubStars > 0 {
+					source += fmt.Sprintf(" (★ %d)", e.GitHubStars)
+				}
+			}
+			if e.ExploitDBID != "" {
+				source = fmt.Sprintf("exploit-db #%s", e.ExploitDBID)
+			}
+			output.PrintBullet(fmt.Sprintf("%s — %s", source, truncate(desc, 60)))
+		}
+	}
+
+	// Nuclei templates
+	if len(d.NucleiTemplates) > 0 {
+		output.PrintSection("Nuclei Templates")
+		for _, t := range d.NucleiTemplates {
+			verified := ""
+			if t.Verified {
+				verified = " ✓"
+			}
+			output.PrintBullet(fmt.Sprintf("%s [%s]%s by %s", t.Name, t.Severity, verified, t.Author))
+		}
+	}
+
+	// Solutions
+	if d.Remediations != nil && len(d.Remediations.Solutions) > 0 {
+		output.PrintSection("Solutions")
+		for _, s := range d.Remediations.Solutions {
+			fmt.Printf("  %s\n", truncate(s.Value, 200))
+		}
+	}
+
+	fmt.Println()
+}
