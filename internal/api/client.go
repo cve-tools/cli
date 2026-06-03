@@ -1,18 +1,28 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 )
+
+const apiKeyPrefix = "cve_live_"
 
 type Client struct {
 	BaseURL    string
 	APIKey     string
 	HTTPClient *http.Client
+
+	mu              sync.Mutex
+	sessionToken    string
+	sessionExpiry   time.Time
+	exchangeFailed  bool
 }
 
 func NewClient(baseURL, apiKey string) *Client {
@@ -25,18 +35,126 @@ func NewClient(baseURL, apiKey string) *Client {
 	}
 }
 
-func (c *Client) do(method, path string) ([]byte, int, error) {
-	req, err := http.NewRequest(method, c.BaseURL+path, nil)
-	if err != nil {
-		return nil, 0, fmt.Errorf("create request: %w", err)
+// bearerToken returns the token to use in Authorization for the next request.
+// For cve_live_* API keys, it lazily exchanges them for a short-lived session
+// token via POST /api/v1/cli/auth and caches the result. Other keys (e.g. a
+// raw session token passed in for debugging) are used as-is.
+func (c *Client) bearerToken() (string, error) {
+	if !strings.HasPrefix(c.APIKey, apiKeyPrefix) {
+		return c.APIKey, nil
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Refresh 60s before expiry to avoid races with server-side TTL.
+	if c.sessionToken != "" && time.Now().Add(60*time.Second).Before(c.sessionExpiry) {
+		return c.sessionToken, nil
+	}
+
+	tok, expiresIn, err := c.exchangeLocked()
+	if err != nil {
+		return "", err
+	}
+	c.sessionToken = tok
+	c.sessionExpiry = time.Now().Add(time.Duration(expiresIn) * time.Second)
+	return c.sessionToken, nil
+}
+
+// exchangeLocked POSTs to /api/v1/cli/auth with the cve_live_* key and returns
+// the session token + TTL. Caller must hold c.mu.
+func (c *Client) exchangeLocked() (string, int, error) {
+	req, err := http.NewRequest("POST", c.BaseURL+"/api/v1/cli/auth", nil)
+	if err != nil {
+		return "", 0, fmt.Errorf("create exchange request: %w", err)
+	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("request failed: %w", err)
+		return "", 0, fmt.Errorf("exchange request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", 0, fmt.Errorf("read exchange response: %w", err)
+	}
+
+	if resp.StatusCode != 200 {
+		return "", 0, c.parseError(data, resp.StatusCode)
+	}
+
+	var result TokenExchangeResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return "", 0, fmt.Errorf("decode exchange response: %w", err)
+	}
+	if result.Token == "" {
+		return "", 0, fmt.Errorf("server returned empty session token")
+	}
+	expiresIn := result.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = 86400
+	}
+	return result.Token, expiresIn, nil
+}
+
+// invalidateSession clears the cached session token so the next call exchanges
+// fresh. Used after a 401 to recover from server-side expiry / revocation.
+func (c *Client) invalidateSession() {
+	c.mu.Lock()
+	c.sessionToken = ""
+	c.sessionExpiry = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *Client) do(method, path string, body any) ([]byte, int, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			return nil, 0, fmt.Errorf("marshal body: %w", err)
+		}
+		bodyReader = bytes.NewReader(buf)
+	}
+
+	send := func() (*http.Response, error) {
+		token, err := c.bearerToken()
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequest(method, c.BaseURL+path, bodyReader)
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return c.HTTPClient.Do(req)
+	}
+
+	resp, err := send()
+	if err != nil {
+		return nil, 0, err
+	}
+	// On 401 with an exchanged session, invalidate and retry once.
+	if resp.StatusCode == 401 && strings.HasPrefix(c.APIKey, apiKeyPrefix) && !c.exchangeFailed {
+		resp.Body.Close()
+		c.invalidateSession()
+		// Rewind body for retry.
+		if body != nil {
+			buf, _ := json.Marshal(body)
+			bodyReader = bytes.NewReader(buf)
+		}
+		c.exchangeFailed = true
+		defer func() { c.exchangeFailed = false }()
+		resp, err = send()
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	defer resp.Body.Close()
 
@@ -44,7 +162,6 @@ func (c *Client) do(method, path string) ([]byte, int, error) {
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("read response: %w", err)
 	}
-
 	return data, resp.StatusCode, nil
 }
 
@@ -69,7 +186,7 @@ func (e *APIError) Error() string { return e.Msg }
 
 // WhoAmI returns the authenticated user's profile.
 func (c *Client) WhoAmI() (*Profile, error) {
-	data, code, err := c.do("GET", "/api/v1/profile")
+	data, code, err := c.do("GET", "/api/v1/profile", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +206,7 @@ func (c *Client) ListCVEs(params url.Values) (*CVEListResponse, error) {
 	if len(params) > 0 {
 		path += "?" + params.Encode()
 	}
-	data, code, err := c.do("GET", path)
+	data, code, err := c.do("GET", path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +222,7 @@ func (c *Client) ListCVEs(params url.Values) (*CVEListResponse, error) {
 
 // GetCVE returns detailed information about a specific CVE.
 func (c *Client) GetCVE(id string) (*CVEDetail, error) {
-	data, code, err := c.do("GET", "/api/v1/cve/detail/"+url.PathEscape(id))
+	data, code, err := c.do("GET", "/api/v1/cve/detail/"+url.PathEscape(id), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +242,7 @@ func (c *Client) SearchCVEs(params url.Values) (*CVEListResponse, error) {
 	if len(params) > 0 {
 		path += "?" + params.Encode()
 	}
-	data, code, err := c.do("GET", path)
+	data, code, err := c.do("GET", path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +258,7 @@ func (c *Client) SearchCVEs(params url.Values) (*CVEListResponse, error) {
 
 // StatsOverview returns aggregate CVE statistics.
 func (c *Client) StatsOverview() (*StatsOverview, error) {
-	data, code, err := c.do("GET", "/api/v1/cve/stats/overview")
+	data, code, err := c.do("GET", "/api/v1/cve/stats/overview", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -153,4 +270,67 @@ func (c *Client) StatsOverview() (*StatsOverview, error) {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	return &result, nil
+}
+
+// ── API Key Management ──────────────────────────────────────
+
+func (c *Client) ListAPIKeys() ([]APIKey, error) {
+	data, code, err := c.do("GET", "/api/v1/api-keys", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, c.parseError(data, code)
+	}
+	var result struct {
+		APIKeys []APIKey `json:"api_keys"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return result.APIKeys, nil
+}
+
+func (c *Client) CreateAPIKey(name string, scopes []string, expiresAt string) (*CreateAPIKeyResponse, error) {
+	body := map[string]any{"name": name}
+	if len(scopes) > 0 {
+		body["scopes"] = scopes
+	}
+	if expiresAt != "" {
+		body["expires_at"] = expiresAt
+	}
+	data, code, err := c.do("POST", "/api/v1/api-keys", body)
+	if err != nil {
+		return nil, err
+	}
+	if code != 201 && code != 200 {
+		return nil, c.parseError(data, code)
+	}
+	var result CreateAPIKeyResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return &result, nil
+}
+
+func (c *Client) RevokeAPIKey(id string) error {
+	data, code, err := c.do("DELETE", "/api/v1/api-keys/"+url.PathEscape(id), nil)
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return c.parseError(data, code)
+	}
+	return nil
+}
+
+func (c *Client) RenameAPIKey(id, name string) error {
+	data, code, err := c.do("PATCH", "/api/v1/api-keys/"+url.PathEscape(id), map[string]any{"name": name})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return c.parseError(data, code)
+	}
+	return nil
 }

@@ -33,6 +33,34 @@ func main() {
 	// --- auth ---
 	authCmd := &cobra.Command{Use: "auth", Short: "Manage authentication"}
 
+	keysCmd := &cobra.Command{Use: "keys", Short: "Manage API keys"}
+
+	keysCreateCmd := &cobra.Command{
+		Use:   "create <name>",
+		Short: "Create a new API key (full key is shown once)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE:  keysCreate,
+	}
+	keysCreateCmd.Flags().String("expires", "", "expiry timestamp (ISO8601, e.g. 2026-12-31T23:59:59Z)")
+	keysCreateCmd.Flags().StringSlice("scope", nil, "scope(s) — repeat or comma-separate (default: read)")
+
+	keysCmd.AddCommand(
+		&cobra.Command{Use: "list", Short: "List your active API keys", RunE: keysList},
+		keysCreateCmd,
+		&cobra.Command{
+			Use:   "revoke <id>",
+			Short: "Revoke an API key by id",
+			Args:  cobra.ExactArgs(1),
+			RunE:  keysRevoke,
+		},
+		&cobra.Command{
+			Use:   "rename <id> <new-name>",
+			Short: "Rename an API key",
+			Args:  cobra.ExactArgs(2),
+			RunE:  keysRename,
+		},
+	)
+
 	authCmd.AddCommand(
 		&cobra.Command{
 			Use:   "login",
@@ -49,6 +77,7 @@ func main() {
 			Short: "Show current authenticated user",
 			RunE:  authWhoAmI,
 		},
+		keysCmd,
 	)
 
 	// --- cve ---
@@ -226,6 +255,90 @@ func authWhoAmI(_ *cobra.Command, _ []string) error {
 	if len(profile.Security.Groups) > 0 {
 		output.PrintKeyValue("Groups", strings.Join(profile.Security.Groups, ", "))
 	}
+	return nil
+}
+
+// ---------- auth keys commands ----------
+
+func keysList(_ *cobra.Command, _ []string) error {
+	c := requireAuth()
+	keys, err := c.ListAPIKeys()
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	if flagJSON {
+		return output.PrintJSON(keys)
+	}
+	if len(keys) == 0 {
+		output.Infof("No API keys.")
+		return nil
+	}
+	headers := []string{"ID", "NAME", "PREFIX", "SCOPES", "LAST USED", "EXPIRES", "CREATED"}
+	rows := make([][]string, 0, len(keys))
+	for _, k := range keys {
+		rows = append(rows, []string{
+			truncate(k.ID, 12),
+			truncate(k.Name, 24),
+			k.KeyPrefix,
+			strings.Join(k.Scopes, ","),
+			formatDate(k.LastUsedAt),
+			formatDate(k.ExpiresAt),
+			formatDate(k.CreatedAt),
+		})
+	}
+	output.PrintTable(headers, rows)
+	return nil
+}
+
+func keysCreate(cmd *cobra.Command, args []string) error {
+	c := requireAuth()
+	name := strings.Join(args, " ")
+
+	expires, _ := cmd.Flags().GetString("expires")
+	scopes, _ := cmd.Flags().GetStringSlice("scope")
+
+	result, err := c.CreateAPIKey(name, scopes, expires)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	if flagJSON {
+		return output.PrintJSON(result)
+	}
+
+	fmt.Println(output.Bold("API Key Created"))
+	fmt.Println()
+	output.PrintKeyValue("ID", result.ID)
+	output.PrintKeyValue("Name", result.Name)
+	output.PrintKeyValue("Scopes", strings.Join(result.Scopes, ", "))
+	if result.ExpiresAt != "" {
+		output.PrintKeyValue("Expires", formatDate(result.ExpiresAt))
+	}
+	fmt.Println()
+	fmt.Println(output.Bold("Secret (shown ONCE — copy it now):"))
+	fmt.Println("  " + result.Key)
+	fmt.Println()
+	return nil
+}
+
+func keysRevoke(_ *cobra.Command, args []string) error {
+	c := requireAuth()
+	if err := c.RevokeAPIKey(args[0]); err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Revoked key %s", args[0])
+	return nil
+}
+
+func keysRename(_ *cobra.Command, args []string) error {
+	c := requireAuth()
+	if err := c.RenameAPIKey(args[0], args[1]); err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Renamed key %s → %s", args[0], args[1])
 	return nil
 }
 
