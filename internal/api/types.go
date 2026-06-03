@@ -189,3 +189,34 @@ type ErrorResponse struct {
 	Error   string `json:"error"`
 	Message string `json:"message,omitempty"`
 }
+
+// TokenExchangeResponse is the response from POST /api/v1/cli/auth.
+type TokenExchangeResponse struct {
+	Token     string   `json:"token"`
+	ExpiresIn int      `json:"expires_in"`
+	UserID    string   `json:"user_id"`
+	Scopes    []string `json:"scopes"`
+}
+
+// APIKey is a key as returned by GET /api/v1/api-keys.
+type APIKey struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	KeyPrefix  string   `json:"key_prefix"`
+	Scopes     []string `json:"scopes"`
+	LastUsedAt string   `json:"last_used_at"`
+	ExpiresAt  string   `json:"expires_at"`
+	CreatedAt  string   `json:"created_at"`
+}
+
+// CreateAPIKeyResponse is returned by POST /api/v1/api-keys, including the
+// only time the full key is ever returned.
+type CreateAPIKeyResponse struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Key       string   `json:"key"`
+	KeyPrefix string   `json:"key_prefix"`
+	Scopes    []string `json:"scopes"`
+	ExpiresAt string   `json:"expires_at"`
+	CreatedAt string   `json:"created_at"`
+}

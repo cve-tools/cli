@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	DefaultBaseURL = "https://app.cvetools.com"
+	DefaultBaseURL = "https://cve.tools"
 	configFile     = ".cvetools.yaml"
 )
 
