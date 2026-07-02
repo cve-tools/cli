@@ -12,6 +12,8 @@ import (
 	"github.com/wippy-projects/cvetools-cli/internal/api"
 	"github.com/wippy-projects/cvetools-cli/internal/config"
 	"github.com/wippy-projects/cvetools-cli/internal/output"
+	"github.com/wippy-projects/cvetools-cli/internal/sbom"
+	"github.com/wippy-projects/cvetools-cli/internal/scan"
 )
 
 var (
@@ -128,7 +130,60 @@ func main() {
 		RunE:  statsOverview,
 	}
 
-	root.AddCommand(authCmd, cveCmd, statsCmd)
+	// --- stack ---
+	stackCmd := &cobra.Command{Use: "stack", Short: "Manage your watched stack (vendors/products)"}
+
+	stackListCmd := &cobra.Command{Use: "list", Short: "List your stack entries", RunE: stackList}
+
+	stackAddCmd := &cobra.Command{
+		Use:   "add <vendor>",
+		Short: "Add a vendor (optionally a product/version) to your stack",
+		Args:  cobra.MinimumNArgs(1),
+		RunE:  stackAdd,
+	}
+	stackAddCmd.Flags().String("product", "", "narrow to a product")
+	stackAddCmd.Flags().String("version", "", "product version")
+
+	stackRmCmd := &cobra.Command{
+		Use:   "rm <id>",
+		Short: "Remove a stack entry by id",
+		Args:  cobra.ExactArgs(1),
+		RunE:  stackRemove,
+	}
+
+	stackClearCmd := &cobra.Command{Use: "clear", Short: "Remove all stack entries", RunE: stackClear}
+	stackClearCmd.Flags().String("source", "", "only clear entries from this source (e.g. sbom, os-scan)")
+	stackClearCmd.Flags().Bool("yes", false, "skip confirmation")
+
+	stackImportCmd := &cobra.Command{
+		Use:   "import",
+		Short: "Import an SBOM (CycloneDX / SPDX) into your stack",
+		RunE:  stackImport,
+	}
+	stackImportCmd.Flags().String("sbom", "", "path to a CycloneDX or SPDX SBOM file (required)")
+	stackImportCmd.Flags().Bool("dry-run", false, "show what would be imported, don't push")
+
+	stackScanCmd := &cobra.Command{
+		Use:   "scan",
+		Short: "Scan this host's installed packages into your stack",
+		RunE:  stackScan,
+	}
+	stackScanCmd.Flags().Bool("all", false, "include every package (default: only CVE-relevant ones)")
+	stackScanCmd.Flags().Bool("dry-run", false, "show what was detected, don't push")
+	stackScanCmd.Flags().String("host", "", "host label for provenance (default: hostname)")
+
+	stackVulnsCmd := &cobra.Command{
+		Use:   "vulns",
+		Short: "Show CVEs affecting your stack, ranked by exploitability",
+		RunE:  stackVulns,
+	}
+	stackVulnsCmd.Flags().Int("limit", 50, "max results")
+	stackVulnsCmd.Flags().Bool("kev", false, "only CISA KEV entries")
+	stackVulnsCmd.Flags().Bool("has-exploit", false, "only CVEs with a public exploit")
+
+	stackCmd.AddCommand(stackListCmd, stackAddCmd, stackRmCmd, stackClearCmd, stackImportCmd, stackScanCmd, stackVulnsCmd)
+
+	root.AddCommand(authCmd, cveCmd, statsCmd, stackCmd)
 
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
@@ -718,4 +773,237 @@ func printCVEDetail(d *api.CVEDetail) {
 	}
 
 	fmt.Println()
+}
+
+// ── stack commands ──────────────────────────────────────────
+
+func stackList(_ *cobra.Command, _ []string) error {
+	c := requireAuth()
+	res, err := c.GetStack()
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	if flagJSON {
+		return output.PrintJSON(res)
+	}
+	if res.Count == 0 {
+		output.Infof("Your stack is empty. Add one: cvetools stack add <vendor>")
+		return nil
+	}
+	rows := make([][]string, 0, len(res.Entries))
+	for _, e := range res.Entries {
+		product := e.Product
+		if product == "" {
+			product = "(all)"
+		}
+		rows = append(rows, []string{e.ID, e.Vendor, product, dash(e.Version), e.Source})
+	}
+	output.PrintTable([]string{"ID", "VENDOR", "PRODUCT", "VERSION", "SOURCE"}, rows)
+	output.Infof("\n%d entries.", res.Count)
+	return nil
+}
+
+func stackAdd(cmd *cobra.Command, args []string) error {
+	c := requireAuth()
+	product, _ := cmd.Flags().GetString("product")
+	version, _ := cmd.Flags().GetString("version")
+	e := api.StackEntryInput{Vendor: args[0], Product: product, Version: version, Source: "manual"}
+	if err := c.AddStackEntry(e); err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	label := e.Vendor
+	if product != "" {
+		label += "/" + product
+	}
+	if version != "" {
+		label += " " + version
+	}
+	output.Infof("Added %s to your stack.", label)
+	return nil
+}
+
+func stackRemove(_ *cobra.Command, args []string) error {
+	c := requireAuth()
+	if err := c.DeleteStackEntry(args[0]); err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Removed %s.", args[0])
+	return nil
+}
+
+func stackClear(cmd *cobra.Command, _ []string) error {
+	c := requireAuth()
+	yes, _ := cmd.Flags().GetBool("yes")
+	source, _ := cmd.Flags().GetString("source")
+	if !yes {
+		target := "your entire stack"
+		if source != "" {
+			target = "all '" + source + "' entries"
+		}
+		fmt.Printf("Remove %s? [y/N]: ", target)
+		var answer string
+		_, _ = fmt.Scanln(&answer)
+		if !strings.EqualFold(strings.TrimSpace(answer), "y") {
+			output.Infof("Cancelled.")
+			return nil
+		}
+	}
+	params := url.Values{}
+	if source != "" {
+		params.Set("source", source)
+	}
+	if err := c.ClearStack(params); err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Cleared.")
+	return nil
+}
+
+func stackImport(cmd *cobra.Command, _ []string) error {
+	path, _ := cmd.Flags().GetString("sbom")
+	if path == "" {
+		output.Errorf("--sbom <file> is required")
+		return nil
+	}
+	entries, err := sbom.Parse(path)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	if len(entries) == 0 {
+		output.Infof("No components found in %s.", path)
+		return nil
+	}
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	if dryRun {
+		output.Infof("Would import %d component(s) from %s:", len(entries), path)
+		printStackInputs(entries)
+		return nil
+	}
+	c := requireAuth()
+	res, err := c.BulkUpsertStack(entries)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Imported %d component(s) from %s (%d rejected).", res.Upserted, path, len(res.Rejected))
+	return nil
+}
+
+func stackScan(cmd *cobra.Command, _ []string) error {
+	all, _ := cmd.Flags().GetBool("all")
+	if mgr := scan.Manager(); mgr == "" {
+		output.Errorf("no supported package manager found (dpkg/rpm/apk)")
+		return nil
+	}
+	entries, err := scan.ScanOS(all)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	host, _ := cmd.Flags().GetString("host")
+	if host == "" {
+		host, _ = os.Hostname()
+	}
+	for i := range entries {
+		entries[i].Host = host
+	}
+	if len(entries) == 0 {
+		output.Infof("No matching packages detected (try --all).")
+		return nil
+	}
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	if dryRun {
+		output.Infof("Detected %d package(s) on %s:", len(entries), host)
+		printStackInputs(entries)
+		return nil
+	}
+	c := requireAuth()
+	res, err := c.BulkUpsertStack(entries)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	output.Infof("Synced %d package(s) from %s into your stack (%d rejected).", res.Upserted, host, len(res.Rejected))
+	return nil
+}
+
+func stackVulns(cmd *cobra.Command, _ []string) error {
+	c := requireAuth()
+	params := url.Values{}
+	if v, _ := cmd.Flags().GetInt("limit"); v > 0 {
+		params.Set("limit", fmt.Sprintf("%d", v))
+	}
+	if v, _ := cmd.Flags().GetBool("kev"); v {
+		params.Set("kev", "true")
+	}
+	if v, _ := cmd.Flags().GetBool("has-exploit"); v {
+		params.Set("has_exploit", "true")
+	}
+	res, err := c.StackVulns(params)
+	if err != nil {
+		output.Errorf("%v", err)
+		return nil
+	}
+	if flagJSON {
+		return output.PrintJSON(res)
+	}
+	if res.EmptyStack {
+		output.Infof("Your stack is empty. Add one: cvetools stack add <vendor>")
+		return nil
+	}
+	if res.Count == 0 {
+		output.Infof("Nothing exploitable in your stack right now.")
+		return nil
+	}
+	rows := make([][]string, 0, len(res.Results))
+	for _, v := range res.Results {
+		rows = append(rows, []string{
+			v.CVE, yesNo(v.InKEV), epssStr(v.EPSS), yesNo(v.HasExploit),
+			dash(v.Priority), truncate(v.Title, 60),
+		})
+	}
+	output.PrintTable([]string{"CVE", "KEV", "EPSS", "EXPLOIT", "PRIORITY", "TITLE"}, rows)
+	output.Infof("\n%d shown · stack totals: %d matched, %d KEV, %d with exploit.",
+		res.Count, res.Summary.Total, res.Summary.Kev, res.Summary.Exploit)
+	return nil
+}
+
+// ── stack helpers ───────────────────────────────────────────
+
+func printStackInputs(entries []api.StackEntryInput) {
+	rows := make([][]string, 0, len(entries))
+	for _, e := range entries {
+		product := e.Product
+		if product == "" {
+			product = "(all)"
+		}
+		rows = append(rows, []string{e.Vendor, product, dash(e.Version), dash(e.Ecosystem)})
+	}
+	output.PrintTable([]string{"VENDOR", "PRODUCT", "VERSION", "ECOSYSTEM"}, rows)
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "—"
+}
+
+func epssStr(v *float64) string {
+	if v == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f%%", *v*100)
 }
