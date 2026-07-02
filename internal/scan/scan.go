@@ -1,13 +1,14 @@
-// Package scan reads the local machine's installed OS packages into stack
-// entries. The CLI is a sensor: it only builds the inventory — the server does
-// the CVE matching. Supported managers: dpkg (Debian/Ubuntu), rpm (RHEL/SUSE),
-// apk (Alpine).
+// Package scan reads the local machine's installed software into stack entries.
+// The CLI is a sensor: it only builds the inventory — the server does the CVE
+// matching. Linux: dpkg (Debian/Ubuntu), rpm (RHEL/SUSE), apk (Alpine).
+// Windows: installed programs from the Uninstall registry via PowerShell.
 package scan
 
 import (
 	"bufio"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"strings"
 
 	"github.com/wippy-projects/cvetools-cli/internal/api"
@@ -67,8 +68,12 @@ func onlyDigits(s string) bool {
 	return true
 }
 
-// Manager returns the detected package manager name, or "" if none.
+// Manager returns the detected inventory source: "windows", or one of the Linux
+// package managers ("dpkg-query"/"rpm"/"apk"), or "" if none.
 func Manager() string {
+	if runtime.GOOS == "windows" {
+		return "windows"
+	}
 	for _, m := range []string{"dpkg-query", "rpm", "apk"} {
 		if _, err := exec.LookPath(m); err == nil {
 			return m
@@ -77,11 +82,12 @@ func Manager() string {
 	return ""
 }
 
-// ScanOS returns installed packages as stack entries. When all is false, only
-// packages matching the interesting allow-list are returned.
+// ScanOS returns installed software as stack entries. When all is false, only
+// entries matching the interesting allow-list are returned.
 func ScanOS(all bool) ([]api.StackEntryInput, error) {
-	mgr := Manager()
-	switch mgr {
+	switch Manager() {
+	case "windows":
+		return scanWindows(all)
 	case "dpkg-query":
 		return run("deb", all, "dpkg-query", "-W", "-f", "${Package}\t${Version}\n")
 	case "rpm":
@@ -89,8 +95,27 @@ func ScanOS(all bool) ([]api.StackEntryInput, error) {
 	case "apk":
 		return runApk(all)
 	default:
-		return nil, fmt.Errorf("no supported package manager found (dpkg/rpm/apk)")
+		return nil, fmt.Errorf("no supported inventory source found (dpkg/rpm/apk/windows)")
 	}
+}
+
+// scanWindows reads installed programs from the 64- and 32-bit Uninstall
+// registry hives via PowerShell (name<TAB>version per line). This is the fast,
+// complete inventory Windows admins expect — Win32_Product would only see MSI
+// packages and is slow. DisplayNames are human strings, so the allow-list rarely
+// curates them well; use --all on Windows to dump everything.
+func scanWindows(all bool) ([]api.StackEntryInput, error) {
+	const tab = "`t" // PowerShell tab escape (backtick-t)
+	ps := "Get-ItemProperty " +
+		"'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
+		"'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' " +
+		"-ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | " +
+		"ForEach-Object { \"$($_.DisplayName)" + tab + "$($_.DisplayVersion)\" }"
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Output()
+	if err != nil {
+		return nil, fmt.Errorf("powershell: %w", err)
+	}
+	return parseTabbed(string(out), "windows", all), nil
 }
 
 func run(ecosystem string, all bool, name string, args ...string) ([]api.StackEntryInput, error) {
