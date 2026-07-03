@@ -891,6 +891,13 @@ func stackImport(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 	output.Infof("Imported %d component(s) from %s (%d rejected).", res.Upserted, path, len(res.Rejected))
+	if res.LimitSkipped > 0 {
+		lim := ""
+		if res.Limit != nil {
+			lim = fmt.Sprintf(" (free-tier limit: %d products)", *res.Limit)
+		}
+		output.Errorf("%d product(s) skipped — plan limit reached%s. Upgrade to monitor more.", res.LimitSkipped, lim)
+	}
 	return nil
 }
 

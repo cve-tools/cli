@@ -43,9 +43,11 @@ type RejectedEntry struct {
 }
 
 type BulkUpsertResponse struct {
-	Upserted int             `json:"upserted"`
-	Rejected []RejectedEntry `json:"rejected"`
-	Revision int             `json:"revision"`
+	Upserted     int             `json:"upserted"`
+	Rejected     []RejectedEntry `json:"rejected"`
+	Revision     int             `json:"revision"`
+	LimitSkipped int             `json:"limit_skipped"`
+	Limit        *int            `json:"limit"`
 }
 
 // StackVuln is one ranked CVE affecting the stack (GET /api/v1/stack/vulns).
