@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,11 +21,24 @@ type Client struct {
 	APIKey     string
 	HTTPClient *http.Client
 
-	mu              sync.Mutex
-	sessionToken    string
-	sessionExpiry   time.Time
-	exchangeFailed  bool
+	mu             sync.Mutex
+	sessionToken   string
+	sessionExpiry  time.Time
+	exchangeFailed bool
+
+	// Rate-limit retry (cve-tools/app#1201): on 429 wait Retry-After (+ jitter)
+	// and try again, at most RetryMax more times. Only 429 is retried — never 5xx.
+	RetryMax     int
+	RetryWaitMax time.Duration // a Retry-After above this is not waited for
+	sleep        func(time.Duration)
+	jitter       func() time.Duration
 }
+
+const (
+	defaultRetryMax     = 3
+	defaultRetryWaitMax = 2 * time.Minute
+	defaultRetryWait    = 5 * time.Second // 429 without a usable Retry-After
+)
 
 func NewClient(baseURL, apiKey string) *Client {
 	return &Client{
@@ -32,6 +47,10 @@ func NewClient(baseURL, apiKey string) *Client {
 		HTTPClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		RetryMax:     defaultRetryMax,
+		RetryWaitMax: defaultRetryWaitMax,
+		sleep:        time.Sleep,
+		jitter:       func() time.Duration { return time.Duration(rand.Int63n(int64(time.Second))) },
 	}
 }
 
@@ -109,12 +128,74 @@ func (c *Client) invalidateSession() {
 	c.mu.Unlock()
 }
 
+// RateLimitError is returned when the server still answers 429 after the
+// retries, or asks for a wait longer than RetryWaitMax.
+type RateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("rate limited by the server — try again in %d s", int(e.RetryAfter.Round(time.Second)/time.Second))
+}
+
+// retryAfter reads a Retry-After header: delay-seconds or an HTTP date.
+// ok=false when it is missing or unreadable.
+func retryAfter(h string, now time.Time) (time.Duration, bool) {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(h); err == nil {
+		if n < 0 {
+			return 0, false
+		}
+		return time.Duration(n) * time.Second, true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// do sends one API request. On 429 it waits Retry-After plus a small jitter
+// (so a fleet of hosts pushing at once does not retry in lockstep) and tries
+// again, at most RetryMax more times; other statuses — 5xx included — are
+// returned as they are. A 429 that is still there, or one asking to wait
+// longer than RetryWaitMax, becomes a *RateLimitError.
 func (c *Client) do(method, path string, body any) ([]byte, int, error) {
+	sleep, jitter := c.sleep, c.jitter
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	if jitter == nil {
+		jitter = func() time.Duration { return 0 }
+	}
+	for attempt := 0; ; attempt++ {
+		data, code, hdr, err := c.doOnce(method, path, body)
+		if err != nil || code != http.StatusTooManyRequests {
+			return data, code, err
+		}
+		wait, ok := retryAfter(hdr.Get("Retry-After"), time.Now())
+		if !ok {
+			wait = defaultRetryWait
+		}
+		if attempt >= c.RetryMax || (c.RetryWaitMax > 0 && wait > c.RetryWaitMax) {
+			return data, code, &RateLimitError{RetryAfter: wait}
+		}
+		sleep(wait + jitter())
+	}
+}
+
+func (c *Client) doOnce(method, path string, body any) ([]byte, int, http.Header, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		buf, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, fmt.Errorf("marshal body: %w", err)
+			return nil, 0, nil, fmt.Errorf("marshal body: %w", err)
 		}
 		bodyReader = bytes.NewReader(buf)
 	}
@@ -138,7 +219,7 @@ func (c *Client) do(method, path string, body any) ([]byte, int, error) {
 
 	resp, err := send()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	// On 401 with an exchanged session, invalidate and retry once.
 	if resp.StatusCode == 401 && strings.HasPrefix(c.APIKey, apiKeyPrefix) && !c.exchangeFailed {
@@ -153,16 +234,16 @@ func (c *Client) do(method, path string, body any) ([]byte, int, error) {
 		defer func() { c.exchangeFailed = false }()
 		resp, err = send()
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("read response: %w", err)
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("read response: %w", err)
 	}
-	return data, resp.StatusCode, nil
+	return data, resp.StatusCode, resp.Header, nil
 }
 
 func (c *Client) parseError(data []byte, statusCode int) error {
