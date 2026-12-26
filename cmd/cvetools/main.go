@@ -39,7 +39,7 @@ func main() {
 
 	keysCreateCmd := &cobra.Command{
 		Use:   "create <name>",
-		Short: "Create a new API key (full key is shown once)",
+		Short: "Create a new API key (done in your profile on cve.tools)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE:  keysCreate,
 	}
