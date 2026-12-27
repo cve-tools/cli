@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ type Client struct {
 	mu             sync.Mutex
 	sessionToken   string
 	sessionExpiry  time.Time
+	scopes         []string // of the key, as the exchange answered
+	exchanged      bool
 	exchangeFailed bool
 
 	// Rate-limit retry (cve-tools/app#1201): on 429 wait Retry-After (+ jitter)
@@ -76,6 +79,7 @@ func (c *Client) bearerToken() (string, error) {
 		return "", err
 	}
 	c.sessionToken = tok
+	c.exchanged = true
 	c.sessionExpiry = time.Now().Add(time.Duration(expiresIn) * time.Second)
 	return c.sessionToken, nil
 }
@@ -109,6 +113,7 @@ func (c *Client) exchangeLocked() (string, int, error) {
 	if err := json.Unmarshal(data, &result); err != nil {
 		return "", 0, fmt.Errorf("decode exchange response: %w", err)
 	}
+	c.scopes = result.Scopes
 	if result.Token == "" {
 		return "", 0, fmt.Errorf("server returned empty session token")
 	}
@@ -126,6 +131,37 @@ func (c *Client) invalidateSession() {
 	c.sessionToken = ""
 	c.sessionExpiry = time.Time{}
 	c.mu.Unlock()
+}
+
+// What to do about a 403 the server gives to a session made from an API key.
+const (
+	msgKeysOnSite = "an API key cannot manage keys — create, rename and revoke them in your profile: https://cve.tools/profile#keys"
+	msgNeedWrite  = "this key is read-only — make a key with write rights (“Read and write”) in your profile: https://cve.tools/profile#keys"
+)
+
+// explainForbidden replaces the server's general «Access denied» with the step
+// that helps, when the key itself is the reason. Otherwise data is unchanged.
+func (c *Client) explainForbidden(method, path string, data []byte) []byte {
+	c.mu.Lock()
+	exchanged, scopes := c.exchanged, c.scopes
+	c.mu.Unlock()
+	if !exchanged || method == http.MethodGet {
+		return data
+	}
+	msg := ""
+	if strings.HasPrefix(path, "/api/v1/api-keys") {
+		msg = msgKeysOnSite
+	} else if !slices.Contains(scopes, "write") && !slices.Contains(scopes, "admin") {
+		msg = msgNeedWrite
+	}
+	if msg == "" {
+		return data
+	}
+	out, err := json.Marshal(ErrorResponse{Error: msg})
+	if err != nil {
+		return data
+	}
+	return out
 }
 
 // RateLimitError is returned when the server still answers 429 after the
@@ -176,6 +212,9 @@ func (c *Client) do(method, path string, body any) ([]byte, int, error) {
 	}
 	for attempt := 0; ; attempt++ {
 		data, code, hdr, err := c.doOnce(method, path, body)
+		if err == nil && code == http.StatusForbidden {
+			return c.explainForbidden(method, path, data), code, nil
+		}
 		if err != nil || code != http.StatusTooManyRequests {
 			return data, code, err
 		}

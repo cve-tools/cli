@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -23,9 +25,22 @@ var (
 )
 
 func main() {
+	if err := newRoot().Execute(); err != nil {
+		output.Errorf("%v", err)
+		os.Exit(1)
+	}
+}
+
+// newRoot builds the command tree. A command reports a failure by returning
+// the error: main prints it once and exits with 1, so scripts and CI see it.
+func newRoot() *cobra.Command {
 	root := &cobra.Command{
-		Use:   "cvetools",
-		Short: "CVE Tools CLI — vulnerability intelligence from your terminal",
+		Use:           "cvetools",
+		Short:         "CVE Tools CLI — vulnerability intelligence from your terminal",
+		SilenceErrors: true, // main prints
+		// Runs after flags and arguments are parsed: the usage text helps with a
+		// mistyped command, not with an error of the server.
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) { cmd.SilenceUsage = true },
 	}
 
 	root.PersistentFlags().StringVar(&flagAPIKey, "api-key", "", "API key (overrides config and env)")
@@ -39,7 +54,7 @@ func main() {
 
 	keysCreateCmd := &cobra.Command{
 		Use:   "create <name>",
-		Short: "Create a new API key (full key is shown once)",
+		Short: "Create a new API key (done in your profile on cve.tools)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE:  keysCreate,
 	}
@@ -184,10 +199,7 @@ func main() {
 	stackCmd.AddCommand(stackListCmd, stackAddCmd, stackRmCmd, stackClearCmd, stackImportCmd, stackScanCmd, stackVulnsCmd)
 
 	root.AddCommand(authCmd, cveCmd, statsCmd, stackCmd)
-
-	if err := root.Execute(); err != nil {
-		os.Exit(1)
-	}
+	return root
 }
 
 // ---------- helpers ----------
@@ -210,7 +222,7 @@ func newClient() *api.Client {
 func requireAuth() *api.Client {
 	c := newClient()
 	if c.APIKey == "" {
-		output.Errorf("Not authenticated. Run: cvetools auth login")
+		output.Errorf("Not authenticated. Run: cvetools auth login, or set CVETOOLS_API_KEY")
 		os.Exit(1)
 	}
 	return c
@@ -249,8 +261,7 @@ func authLogin(_ *cobra.Command, _ []string) error {
 
 	key = strings.TrimSpace(key)
 	if key == "" {
-		output.Errorf("API key cannot be empty")
-		return nil
+		return errors.New("API key cannot be empty")
 	}
 
 	cfg := config.Load()
@@ -263,8 +274,7 @@ func authLogin(_ *cobra.Command, _ []string) error {
 	c := api.NewClient(cfg.BaseURL, key)
 	profile, err := c.WhoAmI()
 	if err != nil {
-		output.Errorf("Authentication failed: %v", err)
-		return nil
+		return fmt.Errorf("authentication failed: %w", err)
 	}
 
 	if err := cfg.Save(); err != nil {
@@ -292,8 +302,7 @@ func authWhoAmI(_ *cobra.Command, _ []string) error {
 	c := requireAuth()
 	profile, err := c.WhoAmI()
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 
 	if flagJSON {
@@ -319,8 +328,7 @@ func keysList(_ *cobra.Command, _ []string) error {
 	c := requireAuth()
 	keys, err := c.ListAPIKeys()
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	if flagJSON {
 		return output.PrintJSON(keys)
@@ -355,8 +363,7 @@ func keysCreate(cmd *cobra.Command, args []string) error {
 
 	result, err := c.CreateAPIKey(name, scopes, expires)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	if flagJSON {
 		return output.PrintJSON(result)
@@ -380,8 +387,7 @@ func keysCreate(cmd *cobra.Command, args []string) error {
 func keysRevoke(_ *cobra.Command, args []string) error {
 	c := requireAuth()
 	if err := c.RevokeAPIKey(args[0]); err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Revoked key %s", args[0])
 	return nil
@@ -390,8 +396,7 @@ func keysRevoke(_ *cobra.Command, args []string) error {
 func keysRename(_ *cobra.Command, args []string) error {
 	c := requireAuth()
 	if err := c.RenameAPIKey(args[0], args[1]); err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Renamed key %s → %s", args[0], args[1])
 	return nil
@@ -436,8 +441,7 @@ func cveList(cmd *cobra.Command, _ []string) error {
 
 	result, err := c.ListCVEs(params)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 
 	if flagJSON {
@@ -454,8 +458,7 @@ func cveShow(_ *cobra.Command, args []string) error {
 	cveID := strings.ToUpper(args[0])
 	detail, err := c.GetCVE(cveID)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 
 	if flagJSON {
@@ -502,8 +505,7 @@ func cveSearch(cmd *cobra.Command, args []string) error {
 
 	result, err := c.SearchCVEs(params)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 
 	if flagJSON {
@@ -521,8 +523,7 @@ func statsOverview(_ *cobra.Command, _ []string) error {
 
 	stats, err := c.StatsOverview()
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 
 	if flagJSON {
@@ -623,7 +624,7 @@ func printCVEDetail(d *api.CVEDetail) {
 	}
 
 	if d.EPSSScore > 0 {
-		output.PrintKeyValue("EPSS", fmt.Sprintf("%.4f (%dth percentile)", d.EPSSScore, int(d.EPSSPercentile)))
+		output.PrintKeyValue("EPSS", fmt.Sprintf("%.4f (%s percentile)", d.EPSSScore, ordinalPercentile(d.EPSSPercentile)))
 	}
 
 	if d.InKEV {
@@ -781,26 +782,38 @@ func stackList(_ *cobra.Command, _ []string) error {
 	c := requireAuth()
 	res, err := c.GetStack()
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	if flagJSON {
 		return output.PrintJSON(res)
 	}
-	if res.Count == 0 {
+	total := len(res.Entries) + len(res.Unmatched)
+	if total == 0 {
 		output.Infof("Your stack is empty. Add one: cvetools stack add <vendor>")
 		return nil
 	}
-	rows := make([][]string, 0, len(res.Entries))
+	rows := make([][]string, 0, total)
 	for _, e := range res.Entries {
 		product := e.Product
 		if product == "" {
 			product = "(all)"
 		}
-		rows = append(rows, []string{e.ID, e.Vendor, product, dash(e.Version), e.Source})
+		rows = append(rows, []string{e.ID, e.Vendor, product, dash(e.Version), e.Source, "yes"})
 	}
-	output.PrintTable([]string{"ID", "VENDOR", "PRODUCT", "VERSION", "SOURCE"}, rows)
-	output.Infof("\n%d entries.", res.Count)
+	for _, e := range res.Unmatched {
+		name := e.RawName
+		if name == "" {
+			name = e.Vendor
+		}
+		rows = append(rows, []string{e.ID, name, dash(e.Product), dash(e.Version), e.Source, "no"})
+	}
+	output.PrintTable([]string{"ID", "VENDOR", "PRODUCT", "VERSION", "SOURCE", "MATCHED"}, rows)
+	if len(res.Unmatched) == 0 {
+		output.Infof("\n%d entries.", total)
+		return nil
+	}
+	output.Infof("\n%d entries: %d matched, %d not matched to a known product (no CVEs are shown for those).",
+		total, len(res.Entries), len(res.Unmatched))
 	return nil
 }
 
@@ -810,8 +823,7 @@ func stackAdd(cmd *cobra.Command, args []string) error {
 	version, _ := cmd.Flags().GetString("version")
 	e := api.StackEntryInput{Vendor: args[0], Product: product, Version: version, Source: "manual"}
 	if err := c.AddStackEntry(e); err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	label := e.Vendor
 	if product != "" {
@@ -827,8 +839,7 @@ func stackAdd(cmd *cobra.Command, args []string) error {
 func stackRemove(_ *cobra.Command, args []string) error {
 	c := requireAuth()
 	if err := c.DeleteStackEntry(args[0]); err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Removed %s.", args[0])
 	return nil
@@ -856,8 +867,7 @@ func stackClear(cmd *cobra.Command, _ []string) error {
 		params.Set("source", source)
 	}
 	if err := c.ClearStack(params); err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Cleared.")
 	return nil
@@ -866,13 +876,11 @@ func stackClear(cmd *cobra.Command, _ []string) error {
 func stackImport(cmd *cobra.Command, _ []string) error {
 	path, _ := cmd.Flags().GetString("sbom")
 	if path == "" {
-		output.Errorf("--sbom <file> is required")
-		return nil
+		return errors.New("--sbom <file> is required")
 	}
 	entries, err := sbom.Parse(path)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	if len(entries) == 0 {
 		output.Infof("No components found in %s.", path)
@@ -887,8 +895,7 @@ func stackImport(cmd *cobra.Command, _ []string) error {
 	c := requireAuth()
 	res, err := c.BulkUpsertStack(entries)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Imported %d component(s) from %s (%d rejected).", res.Upserted, path, len(res.Rejected))
 	if res.LimitSkipped > 0 {
@@ -904,13 +911,11 @@ func stackImport(cmd *cobra.Command, _ []string) error {
 func stackScan(cmd *cobra.Command, _ []string) error {
 	all, _ := cmd.Flags().GetBool("all")
 	if mgr := scan.Manager(); mgr == "" {
-		output.Errorf("no supported package manager found (dpkg/rpm/apk)")
-		return nil
+		return errors.New("no supported package manager found (dpkg/rpm/apk)")
 	}
 	entries, err := scan.ScanOS(all)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	host, _ := cmd.Flags().GetString("host")
 	if host == "" {
@@ -932,8 +937,7 @@ func stackScan(cmd *cobra.Command, _ []string) error {
 	c := requireAuth()
 	res, err := c.BulkUpsertStack(entries)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	output.Infof("Synced %d package(s) from %s into your stack (%d rejected).", res.Upserted, host, len(res.Rejected))
 	return nil
@@ -953,8 +957,7 @@ func stackVulns(cmd *cobra.Command, _ []string) error {
 	}
 	res, err := c.StackVulns(params)
 	if err != nil {
-		output.Errorf("%v", err)
-		return nil
+		return err
 	}
 	if flagJSON {
 		return output.PrintJSON(res)
@@ -1006,6 +1009,25 @@ func yesNo(b bool) string {
 		return "yes"
 	}
 	return "—"
+}
+
+// ordinalPercentile turns the API's 0..1 fraction into "97th", as the site does
+// (ordinalPercentile in kevWindow.ts): EPSS rounds its top scores to 1.0, but no
+// CVE sits above every CVE, so the highest is "99th".
+func ordinalPercentile(p float64) string {
+	n := int(max(0, min(99, math.Round(p*100))))
+	suffix := "th"
+	if n < 11 || n > 13 {
+		switch n % 10 {
+		case 1:
+			suffix = "st"
+		case 2:
+			suffix = "nd"
+		case 3:
+			suffix = "rd"
+		}
+	}
+	return fmt.Sprintf("%d%s", n, suffix)
 }
 
 func epssStr(v *float64) string {
