@@ -27,17 +27,17 @@ func Path() string {
 	return filepath.Join(home, configFile)
 }
 
+// Load reads the config file, if there is one, then the environment, which wins:
+// CI has no file, only CVETOOLS_API_KEY and CVETOOLS_BASE_URL.
 func Load() *Config {
 	cfg := &Config{
 		BaseURL: DefaultBaseURL,
 		Output:  "table",
 	}
 
-	data, err := os.ReadFile(Path())
-	if err != nil {
-		return cfg
+	if data, err := os.ReadFile(Path()); err == nil {
+		_ = yaml.Unmarshal(data, cfg)
 	}
-	_ = yaml.Unmarshal(data, cfg)
 
 	if v := os.Getenv("CVETOOLS_API_KEY"); v != "" {
 		cfg.APIKey = v

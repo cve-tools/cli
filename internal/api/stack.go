@@ -17,14 +17,19 @@ type StackEntry struct {
 	Ecosystem string `json:"ecosystem"`
 	Source    string `json:"source"`
 	Host      string `json:"host"`
+	RawName   string `json:"raw_name,omitempty"` // package name as the host reported it
+	Resolved  bool   `json:"resolved"`
 	FirstSeen string `json:"first_seen"`
 	LastSeen  string `json:"last_seen"`
 }
 
+// StackListResponse is the whole stack. Entries are matched to a known product;
+// Unmatched are packages the server could not match. Count is of Entries only.
 type StackListResponse struct {
-	Entries  []StackEntry `json:"entries"`
-	Count    int          `json:"count"`
-	Revision int          `json:"revision"`
+	Entries   []StackEntry `json:"entries"`
+	Count     int          `json:"count"`
+	Unmatched []StackEntry `json:"unmatched"`
+	Revision  int          `json:"revision"`
 }
 
 // StackEntryInput is the payload for POST /api/v1/stack and the /bulk endpoint.

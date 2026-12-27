@@ -136,7 +136,7 @@ func (c *Client) invalidateSession() {
 // What to do about a 403 the server gives to a session made from an API key.
 const (
 	msgKeysOnSite = "an API key cannot manage keys — create, rename and revoke them in your profile: https://cve.tools/profile#keys"
-	msgNeedWrite  = "this key can only read — create a key with “Read and write” in your profile: https://cve.tools/profile#keys"
+	msgNeedWrite  = "this key is read-only — make a key with write rights (“Read and write”) in your profile: https://cve.tools/profile#keys"
 )
 
 // explainForbidden replaces the server's general «Access denied» with the step
